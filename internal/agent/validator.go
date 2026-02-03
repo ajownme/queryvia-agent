@@ -5,7 +5,7 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/queryvia/agent/internal/config"
+	"github.com/ajownme/queryvia-agent/internal/config"
 )
 
 // QueryValidator validates SQL queries before execution

@@ -7,9 +7,9 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/queryvia/agent/internal/agent"
-	"github.com/queryvia/agent/internal/config"
-	"github.com/queryvia/agent/internal/logger"
+	"github.com/ajownme/queryvia-agent/internal/agent"
+	"github.com/ajownme/queryvia-agent/internal/config"
+	"github.com/ajownme/queryvia-agent/internal/logger"
 )
 
 var (

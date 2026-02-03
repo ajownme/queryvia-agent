@@ -3,7 +3,7 @@ package agent
 import (
 	"testing"
 
-	"github.com/queryvia/agent/internal/config"
+	"github.com/ajownme/queryvia-agent/internal/config"
 )
 
 func TestQueryValidator(t *testing.T) {

@@ -8,7 +8,7 @@ import (
 
 	_ "github.com/go-sql-driver/mysql"
 	_ "github.com/lib/pq"
-	"github.com/queryvia/agent/internal/config"
+	"github.com/ajownme/queryvia-agent/internal/config"
 )
 
 // DatabaseConnector defines the interface for database connectors
