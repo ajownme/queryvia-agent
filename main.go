@@ -1,11 +1,12 @@
 package main
 
 import (
-	"crypto/tls"
+	"bytes"
 	"database/sql"
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"net/url"
@@ -17,16 +18,13 @@ import (
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
-	"github.com/gorilla/websocket"
 	_ "github.com/lib/pq"
 )
 
 const (
-	Version           = "1.0.0"
-	DefaultServerURL  = "wss://queryvia.com/agent/ws"
-	ReconnectDelay    = 5 * time.Second
-	PingInterval      = 30 * time.Second
-	MaxReconnectDelay = 5 * time.Minute
+	Version          = "1.1.0"
+	DefaultServerURL = "https://queryvia.com"
+	PollInterval     = 2 * time.Second
 )
 
 type Config struct {
@@ -38,19 +36,21 @@ type Config struct {
 	Verbose     bool
 }
 
-type QueryRequest struct {
-	ID    string `json:"id"`
-	SQL   string `json:"sql"`
-	Type  string `json:"type"` // "query" or "ping"
+type PollResponse struct {
+	Queries []QueryRequest `json:"queries"`
 }
 
-type QueryResponse struct {
+type QueryRequest struct {
+	ID  string `json:"id"`
+	SQL string `json:"sql"`
+}
+
+type QueryResult struct {
 	ID      string                   `json:"id"`
 	Success bool                     `json:"success"`
 	Columns []string                 `json:"columns,omitempty"`
 	Rows    []map[string]interface{} `json:"rows,omitempty"`
 	Error   string                   `json:"error,omitempty"`
-	Type    string                   `json:"type"` // "result" or "pong"
 }
 
 type SchemaInfo struct {
@@ -75,13 +75,14 @@ var dangerousPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)LOAD\s+DATA`),
 }
 
+var httpClient = &http.Client{
+	Timeout: 30 * time.Second,
+}
+
 func main() {
 	config := parseFlags()
 
-	if config.Verbose {
-		log.Printf("QueryVia Agent v%s starting...", Version)
-		log.Printf("Connecting to: %s", config.ServerURL)
-	}
+	log.Printf("QueryVia Agent v%s starting...", Version)
 
 	// Validate database connection
 	db, err := connectDatabase(config)
@@ -90,23 +91,39 @@ func main() {
 	}
 	defer db.Close()
 
-	if config.Verbose {
-		log.Println("Database connection successful")
+	log.Println("Database connection successful")
+
+	// Get schema info
+	schema, err := getSchemaInfo(db, config.DBType)
+	if err != nil {
+		log.Printf("Warning: Failed to get schema info: %v", err)
+	}
+
+	// Register with server
+	if err := registerAgent(config, schema); err != nil {
+		log.Printf("Warning: Failed to register with server: %v", err)
+	} else {
+		log.Println("Registered with QueryVia server")
 	}
 
 	// Handle graceful shutdown
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
 
+	stopChan := make(chan struct{})
+
 	go func() {
 		<-sigChan
 		log.Println("Shutting down...")
-		db.Close()
-		os.Exit(0)
+		close(stopChan)
 	}()
 
-	// Connect to QueryVia server with reconnection logic
-	runAgent(config, db)
+	// Start polling loop
+	log.Println("Connected to QueryVia - waiting for queries...")
+	runPollingLoop(config, db, stopChan)
+
+	db.Close()
+	log.Println("Agent stopped")
 }
 
 func parseFlags() *Config {
@@ -114,7 +131,7 @@ func parseFlags() *Config {
 
 	flag.StringVar(&config.AgentKey, "key", os.Getenv("QUERYVIA_AGENT_KEY"), "Agent key from QueryVia dashboard")
 	flag.StringVar(&config.DatabaseURL, "db", os.Getenv("QUERYVIA_DATABASE_URL"), "Database connection URL")
-	flag.StringVar(&config.ServerURL, "server", getEnvOrDefault("QUERYVIA_SERVER_URL", DefaultServerURL), "QueryVia server WebSocket URL")
+	flag.StringVar(&config.ServerURL, "server", getEnvOrDefault("QUERYVIA_SERVER_URL", DefaultServerURL), "QueryVia server URL")
 	flag.StringVar(&config.DBType, "type", os.Getenv("QUERYVIA_DB_TYPE"), "Database type: mysql or postgresql")
 	flag.IntVar(&config.MaxRows, "max-rows", 1000, "Maximum rows to return per query")
 	flag.BoolVar(&config.Verbose, "verbose", false, "Enable verbose logging")
@@ -163,7 +180,6 @@ func connectDatabase(config *Config) (*sql.DB, error) {
 
 	switch config.DBType {
 	case "mysql":
-		// Convert URL format to DSN if needed
 		dsn := config.DatabaseURL
 		if strings.HasPrefix(dsn, "mysql://") {
 			dsn, err = mysqlURLToDSN(dsn)
@@ -182,12 +198,10 @@ func connectDatabase(config *Config) (*sql.DB, error) {
 		return nil, err
 	}
 
-	// Configure connection pool
 	db.SetMaxOpenConns(5)
 	db.SetMaxIdleConns(2)
 	db.SetConnMaxLifetime(5 * time.Minute)
 
-	// Test connection
 	if err := db.Ping(); err != nil {
 		return nil, fmt.Errorf("database ping failed: %v", err)
 	}
@@ -212,155 +226,125 @@ func mysqlURLToDSN(mysqlURL string) (string, error) {
 	return fmt.Sprintf("%s:%s@tcp(%s:%s)/%s?parseTime=true", u.User.Username(), password, host, port, database), nil
 }
 
-func runAgent(config *Config, db *sql.DB) {
-	reconnectDelay := ReconnectDelay
-
-	for {
-		err := connectAndServe(config, db)
-		if err != nil {
-			log.Printf("Connection error: %v", err)
-		}
-
-		log.Printf("Reconnecting in %v...", reconnectDelay)
-		time.Sleep(reconnectDelay)
-
-		// Exponential backoff
-		reconnectDelay = reconnectDelay * 2
-		if reconnectDelay > MaxReconnectDelay {
-			reconnectDelay = MaxReconnectDelay
-		}
+func registerAgent(config *Config, schema *SchemaInfo) error {
+	body := map[string]interface{}{}
+	if schema != nil {
+		body["schema"] = schema
 	}
+
+	jsonBody, _ := json.Marshal(body)
+
+	req, err := http.NewRequest("POST", config.ServerURL+"/api/agent/register", bytes.NewBuffer(jsonBody))
+	if err != nil {
+		return err
+	}
+
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Agent-Key", config.AgentKey)
+	req.Header.Set("X-Agent-Version", Version)
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != 200 {
+		body, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("registration failed: %s", string(body))
+	}
+
+	return nil
 }
 
-func connectAndServe(config *Config, db *sql.DB) error {
-	// Set up WebSocket connection with TLS
-	dialer := websocket.Dialer{
-		TLSClientConfig: &tls.Config{
-			MinVersion: tls.VersionTLS12,
-		},
-		HandshakeTimeout: 10 * time.Second,
-	}
+func runPollingLoop(config *Config, db *sql.DB, stopChan chan struct{}) {
+	ticker := time.NewTicker(PollInterval)
+	defer ticker.Stop()
 
-	// Add agent key to headers
-	headers := http.Header{}
-	headers.Set("X-Agent-Key", config.AgentKey)
-	headers.Set("X-Agent-Version", Version)
-
-	conn, _, err := dialer.Dial(config.ServerURL, headers)
-	if err != nil {
-		return fmt.Errorf("websocket dial failed: %v", err)
-	}
-	defer conn.Close()
-
-	if config.Verbose {
-		log.Println("Connected to QueryVia server")
-	}
-
-	// Send schema information on connect
-	schema, err := getSchemaInfo(db, config.DBType)
-	if err != nil {
-		log.Printf("Warning: Failed to get schema info: %v", err)
-	} else {
-		schemaMsg, _ := json.Marshal(map[string]interface{}{
-			"type":   "schema",
-			"schema": schema,
-		})
-		conn.WriteMessage(websocket.TextMessage, schemaMsg)
-	}
-
-	// Set up ping ticker
-	pingTicker := time.NewTicker(PingInterval)
-	defer pingTicker.Stop()
-
-	// Handle incoming messages
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		for {
-			_, message, err := conn.ReadMessage()
-			if err != nil {
-				if config.Verbose {
-					log.Printf("Read error: %v", err)
-				}
-				return
-			}
-
-			var req QueryRequest
-			if err := json.Unmarshal(message, &req); err != nil {
-				log.Printf("Invalid message: %v", err)
-				continue
-			}
-
-			if req.Type == "ping" {
-				response := QueryResponse{
-					ID:      req.ID,
-					Success: true,
-					Type:    "pong",
-				}
-				respBytes, _ := json.Marshal(response)
-				conn.WriteMessage(websocket.TextMessage, respBytes)
-				continue
-			}
-
-			// Process query
-			go func(req QueryRequest) {
-				response := processQuery(db, config, req)
-				respBytes, _ := json.Marshal(response)
-				conn.WriteMessage(websocket.TextMessage, respBytes)
-			}(req)
-		}
-	}()
-
-	// Keep connection alive
 	for {
 		select {
-		case <-done:
-			return fmt.Errorf("connection closed")
-		case <-pingTicker.C:
-			if err := conn.WriteMessage(websocket.PingMessage, nil); err != nil {
-				return fmt.Errorf("ping failed: %v", err)
+		case <-stopChan:
+			return
+		case <-ticker.C:
+			queries, err := pollForQueries(config)
+			if err != nil {
+				if config.Verbose {
+					log.Printf("Poll error: %v", err)
+				}
+				continue
+			}
+
+			for _, query := range queries {
+				result := executeQuery(db, config, query)
+				if err := submitResult(config, result); err != nil {
+					log.Printf("Failed to submit result: %v", err)
+				} else if config.Verbose {
+					log.Printf("Executed query %s", query.ID)
+				}
 			}
 		}
 	}
 }
 
-func processQuery(db *sql.DB, config *Config, req QueryRequest) QueryResponse {
-	response := QueryResponse{
-		ID:   req.ID,
-		Type: "result",
+func pollForQueries(config *Config) ([]QueryRequest, error) {
+	req, err := http.NewRequest("GET", config.ServerURL+"/api/agent/poll", nil)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Set("X-Agent-Key", config.AgentKey)
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != 200 {
+		return nil, fmt.Errorf("poll failed with status %d", resp.StatusCode)
+	}
+
+	var pollResp PollResponse
+	if err := json.NewDecoder(resp.Body).Decode(&pollResp); err != nil {
+		return nil, err
+	}
+
+	return pollResp.Queries, nil
+}
+
+func executeQuery(db *sql.DB, config *Config, query QueryRequest) QueryResult {
+	result := QueryResult{
+		ID: query.ID,
 	}
 
 	// Validate SQL is read-only
-	if !isReadOnlySQL(req.SQL) {
-		response.Success = false
-		response.Error = "Only SELECT queries are allowed"
-		return response
+	if !isReadOnlySQL(query.SQL) {
+		result.Success = false
+		result.Error = "Only SELECT queries are allowed"
+		return result
 	}
 
 	if config.Verbose {
-		log.Printf("Executing query: %s", req.SQL)
+		log.Printf("Executing: %s", query.SQL)
 	}
 
-	// Execute query with timeout
-	rows, err := db.Query(req.SQL)
+	rows, err := db.Query(query.SQL)
 	if err != nil {
-		response.Success = false
-		response.Error = fmt.Sprintf("Query failed: %v", err)
-		return response
+		result.Success = false
+		result.Error = fmt.Sprintf("Query failed: %v", err)
+		return result
 	}
 	defer rows.Close()
 
-	// Get column names
 	columns, err := rows.Columns()
 	if err != nil {
-		response.Success = false
-		response.Error = fmt.Sprintf("Failed to get columns: %v", err)
-		return response
+		result.Success = false
+		result.Error = fmt.Sprintf("Failed to get columns: %v", err)
+		return result
 	}
-	response.Columns = columns
+	result.Columns = columns
 
-	// Fetch rows
-	response.Rows = make([]map[string]interface{}, 0)
+	result.Rows = make([]map[string]interface{}, 0)
 	rowCount := 0
 
 	for rows.Next() && rowCount < config.MaxRows {
@@ -371,40 +355,62 @@ func processQuery(db *sql.DB, config *Config, req QueryRequest) QueryResponse {
 		}
 
 		if err := rows.Scan(valuePtrs...); err != nil {
-			response.Success = false
-			response.Error = fmt.Sprintf("Failed to scan row: %v", err)
-			return response
+			result.Success = false
+			result.Error = fmt.Sprintf("Failed to scan row: %v", err)
+			return result
 		}
 
 		row := make(map[string]interface{})
 		for i, col := range columns {
 			val := values[i]
-			// Convert byte slices to strings
 			if b, ok := val.([]byte); ok {
 				row[col] = string(b)
 			} else {
 				row[col] = val
 			}
 		}
-		response.Rows = append(response.Rows, row)
+		result.Rows = append(result.Rows, row)
 		rowCount++
 	}
 
-	response.Success = true
-	return response
+	result.Success = true
+	return result
+}
+
+func submitResult(config *Config, result QueryResult) error {
+	jsonBody, _ := json.Marshal(result)
+
+	req, err := http.NewRequest("POST", config.ServerURL+"/api/agent/result", bytes.NewBuffer(jsonBody))
+	if err != nil {
+		return err
+	}
+
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Agent-Key", config.AgentKey)
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != 200 {
+		body, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("submit failed: %s", string(body))
+	}
+
+	return nil
 }
 
 func isReadOnlySQL(sql string) bool {
 	normalized := strings.TrimSpace(sql)
 
-	// Check for dangerous patterns
 	for _, pattern := range dangerousPatterns {
 		if pattern.MatchString(normalized) {
 			return false
 		}
 	}
 
-	// Must start with SELECT, WITH, SHOW, DESCRIBE, or EXPLAIN
 	upperSQL := strings.ToUpper(normalized)
 	validStarts := []string{"SELECT ", "WITH ", "SHOW ", "DESCRIBE ", "EXPLAIN ", "DESC "}
 	for _, start := range validStarts {
